@@ -46,7 +46,10 @@ const POLL_MS = 15_000
  * when it has nothing better to link to.
  */
 function matches(room: Room, wanted: string): boolean {
-  return room.username === wanted || room.id === wanted
+  // TikTok handles are case-insensitive, and the backend already dedupes them
+  // that way (`lower(username)`), so a link typed in a different case must find
+  // the same room rather than dead-ending on "No such stream".
+  return room.username.toLowerCase() === wanted.toLowerCase() || room.id === wanted
 }
 
 export default function StreamProfile({

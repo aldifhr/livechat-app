@@ -7,13 +7,33 @@
 
 export type ChimeType = 'gift' | 'follow' | 'comment'
 
+/**
+ * One AudioContext for the whole page.
+ *
+ * A new context per chime leaked one audio graph per message and, worse, hit
+ * the browser's cap on how many contexts a page may create: after a handful of
+ * comments every later chime threw and the dock went silent. Contexts are
+ * expensive and meant to be reused; the oscillators are the throwaway part.
+ */
+let sharedContext: AudioContext | null = null
+
+function audioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null
+  const Context =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+  if (!Context) return null
+  if (!sharedContext || sharedContext.state === 'closed') sharedContext = new Context()
+  // Autoplay policy: a context created outside a gesture starts suspended.
+  // Resuming is best-effort; a browser that refuses simply plays nothing.
+  if (sharedContext.state === 'suspended') void sharedContext.resume().catch(() => {})
+  return sharedContext
+}
+
 export function playChime(type: ChimeType) {
-  if (typeof window === 'undefined') return
+  const ctx = audioContext()
+  if (!ctx) return
   try {
-    const AudioContextClass =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
-    const ctx = new AudioContextClass()
     const osc = ctx.createOscillator()
     const gain = ctx.createGain()
     osc.connect(gain)
@@ -43,5 +63,14 @@ export function playChime(type: ChimeType) {
       osc.start(now)
       osc.stop(now + 0.1)
     }
-  } catch {}
+
+    // The nodes outlive this call only until the scheduled stop; release them
+    // then rather than leaving a detached graph per message.
+    osc.onended = () => {
+      osc.disconnect()
+      gain.disconnect()
+    }
+  } catch {
+    // A chime is decoration: a browser that refuses audio must not break chat.
+  }
 }

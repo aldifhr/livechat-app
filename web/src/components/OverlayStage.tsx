@@ -58,6 +58,7 @@ type PreviewStyle = {
   bubbleOpacity?: number
   giftColour?: string
   title?: string
+  titleColour?: string
   /** The cat's palette and chonk, which the text overlays have no place for. */
   pal?: string
   chonk?: boolean
@@ -139,6 +140,7 @@ export default function OverlayStage({
           giftColour: previewStyle.giftColour,
           // Only the board carries one; the chat page has no place for it.
           title: previewStyle.title,
+          titleColour: previewStyle.titleColour,
           // Only the cat carries these; the text overlays ignore them.
           pal: previewStyle.pal,
           chonk: previewStyle.chonk,

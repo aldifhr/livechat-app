@@ -39,9 +39,19 @@ type Entry = { count: number; firstAttempt: number }
 const attempts = new Map<string, Entry>()
 
 function clientKey(request: NextRequest): string {
+  // X-Real-IP is set by nginx from the socket address, so it is the one value a
+  // caller cannot write. X-Forwarded-For is client-supplied and nginx appends to
+  // it: the first hop is whatever the caller claimed, the last is what nginx
+  // actually saw. Keying on the first hop let a script rotate a fake header and
+  // dodge the limiter entirely.
+  const real = request.headers.get('x-real-ip')?.trim()
+  if (real) return real
   const fwd = request.headers.get('x-forwarded-for')
-  if (fwd) return fwd.split(',')[0].trim()
-  return request.headers.get('x-real-ip') || 'unknown'
+  if (fwd) {
+    const hops = fwd.split(',').map((hop) => hop.trim()).filter(Boolean)
+    if (hops.length) return hops[hops.length - 1]
+  }
+  return 'unknown'
 }
 
 function recordFailure(key: string): void {

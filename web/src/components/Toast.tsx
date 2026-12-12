@@ -39,6 +39,11 @@ export function useToast(): (text: string) => void {
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([])
+  // The portal needs a DOM to point at, and the server has none: rendering it
+  // during SSR throws `document is not defined` and takes every console page
+  // down with it. Toasts only ever appear after an interaction, so nothing is
+  // lost by waiting for the client to mount.
+  const [mounted, setMounted] = useState(false)
   const nextId = useRef(0)
   // The timers are tracked so a toast that is dismissed by hand, or a provider
   // that unmounts, does not leave one firing into a component that is gone.
@@ -66,6 +71,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   )
 
   useEffect(() => {
+    setMounted(true)
+  }, [])
+
+  useEffect(() => {
     const pending = timers.current
     return () => {
       for (const timer of pending.values()) window.clearTimeout(timer)
@@ -83,19 +92,20 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           anchors to the wrapper instead of the viewport — the toast would
           land at the bottom of the content, not the bottom-right of the
           screen. */}
-      {createPortal(
-        <div className="toasts" role="status" aria-live="polite">
-          {toasts.map((toast) => (
-            <div className="toast" key={toast.id}>
-              <span>{toast.text}</span>
-              <button className="toast-close" onClick={() => dismiss(toast.id)} aria-label="Dismiss">
-                ×
-              </button>
-            </div>
-          ))}
-        </div>,
-        document.body,
-      )}
+      {mounted &&
+        createPortal(
+          <div className="toasts" role="status" aria-live="polite">
+            {toasts.map((toast) => (
+              <div className="toast" key={toast.id}>
+                <span>{toast.text}</span>
+                <button className="toast-close" onClick={() => dismiss(toast.id)} aria-label="Dismiss">
+                  ×
+                </button>
+              </div>
+            ))}
+          </div>,
+          document.body,
+        )}
     </ToastContext.Provider>
   )
 }

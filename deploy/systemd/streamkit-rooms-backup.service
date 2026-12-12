@@ -1,5 +1,5 @@
 [Unit]
-Description=Back up StreamKit state from Convex
+Description=Back up StreamKit state from PostgreSQL
 
 [Service]
 Type=oneshot

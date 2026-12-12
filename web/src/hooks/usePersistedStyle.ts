@@ -30,7 +30,7 @@
  *     panel that landed first is not undone by this one.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react'
 import { api } from '@/lib/client/api'
 import type { Room } from '@/lib/types'
 
@@ -73,6 +73,12 @@ interface Options<S> {
   write: (style: S) => Record<string, unknown>
   /** Whether this style is already the room's saved one. */
   isSameAsStored?: (style: S, stored: Record<string, unknown>) => boolean
+  /**
+   * The room config a save merges into, shared with every other customizer on
+   * the page. Without it each hook instance keeps its own copy, and a save from
+   * one instance writes back the stale copy of the others' fields.
+   */
+  sharedBase?: MutableRefObject<Record<string, unknown>>
 }
 
 export function usePersistedStyle<S extends object>({
@@ -81,6 +87,7 @@ export function usePersistedStyle<S extends object>({
   read,
   write,
   isSameAsStored,
+  sharedBase,
 }: Options<S>): PersistedStyle<S> {
   const [current, setCurrent] = useState<S>(fallback)
   const [state, setState] = useState<SaveState>('idle')
@@ -90,9 +97,13 @@ export function usePersistedStyle<S extends object>({
   // The config the room was last read with, and then whatever we have written since.
   // Read-modify-write is the only way to save one overlay's fields without the
   // store treating the write as the room's entire configuration.
-  const base = useRef<Record<string, unknown>>({})
+  const ownBase = useRef<Record<string, unknown>>({})
+  const base = sharedBase ?? ownBase
   const latest = useRef<S>(current)
   const disposed = useRef(false)
+  // Bumped by every edit and every reload, so a save that resolves late can tell
+  // whether the style it wrote is still the one on screen.
+  const version = useRef(0)
 
   useEffect(() => {
     latest.current = current
@@ -113,6 +124,7 @@ export function usePersistedStyle<S extends object>({
     const config = saved ?? {}
     base.current = { ...config }
     latest.current = read(structuredClone(config))
+    version.current += 1
     setCurrent(latest.current)
     setState('idle')
     // `read` is a closure rebuilt every render; depending on it would reload on
@@ -124,6 +136,7 @@ export function usePersistedStyle<S extends object>({
     (change: Partial<S>) => {
       const next = { ...latest.current, ...change }
       latest.current = next
+      version.current += 1
       setCurrent(next)
       if (!roomId) return
 
@@ -142,6 +155,7 @@ export function usePersistedStyle<S extends object>({
     if (!roomId) return
     const fields = write(latest.current)
     const before = base.current
+    const startedAt = version.current
     setState('saving')
     api
       .saveStyle(roomId, before, fields)
@@ -151,7 +165,9 @@ export function usePersistedStyle<S extends object>({
         // already moved base.current past `before`, and overwriting it here would
         // lose that save.
         base.current = { ...before, ...fields }
-        setState('saved')
+        // An edit made while this write was in flight is still unwritten. Calling
+        // it saved would hide the Save button and lose the edit on navigation.
+        setState(version.current === startedAt ? 'saved' : 'dirty')
       })
       .catch(() => {
         if (disposed.current) return

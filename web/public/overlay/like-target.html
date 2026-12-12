@@ -258,6 +258,22 @@
     draw()
   }
 
+  /**
+   * A style pushed by the backend for this room.
+   *
+   * The frame is the room's whole style, so a missing key means "default". Each
+   * value is checked anyway: a string where a number belongs reaches `draw()`
+   * and turns the bar into `NaN%` with no error anywhere.
+   */
+  function applyPushedStyle(style) {
+    config.likeTarget = Number.isFinite(style.likeTarget) ? Math.max(1, Math.min(10000000, Math.round(style.likeTarget))) : STYLE_DEFAULTS.likeTarget
+    config.likeTitle = typeof style.likeTitle === 'string' ? style.likeTitle : STYLE_DEFAULTS.likeTitle
+    config.likeSize = Number.isFinite(style.likeSize) ? Math.max(8, Math.min(96, style.likeSize)) : STYLE_DEFAULTS.likeSize
+    config.likeBarColour = typeof style.likeBarColour === 'string' && style.likeBarColour ? style.likeBarColour : STYLE_DEFAULTS.likeBarColour
+    config.likeTextColour = typeof style.likeTextColour === 'string' && style.likeTextColour ? style.likeTextColour : STYLE_DEFAULTS.likeTextColour
+    config.likePosition = typeof style.likePosition === 'string' ? style.likePosition : STYLE_DEFAULTS.likePosition
+  }
+
   window.addEventListener('message', function (event) {
     var parentOrigin = ''
     try { parentOrigin = new URL(document.referrer).origin } catch (_) {}
@@ -323,21 +339,32 @@
 
   function open(roomId) {
     var socket
+    var heartbeat = null
+    var lastSeen = Date.now()
     try { socket = socketFor(config.baseUrl, roomId) }
     catch (error) { setTimeout(connect, 5000); return }
 
+    // Half-open sockets fire neither error nor close; the ping/pong the backend
+    // already answers is what lets this page notice and reconnect.
+    function beat() {
+      if (Date.now() - lastSeen > 45000) { try { socket.close() } catch (error) {}; return }
+      try { socket.send(JSON.stringify({ type: 'ping' })) } catch (error) {}
+    }
+
+    socket.onopen = function () {
+      lastSeen = Date.now()
+      heartbeat = setInterval(beat, 15000)
+    }
+
     socket.onmessage = function (event) {
+      lastSeen = Date.now()
       var frame
       try { frame = JSON.parse(event.data) } catch (error) { return }
       if (!frame) return
 
       if (frame.type === 'config' && frame.config) {
         if (Object.keys(frame.config).length === 0) return
-        Object.keys(STYLE_DEFAULTS).forEach(function (key) { config[key] = STYLE_DEFAULTS[key] })
-        Object.keys(frame.config).forEach(function (key) {
-          if (frame.config[key] === undefined || frame.config[key] === null) return
-          if (Object.prototype.hasOwnProperty.call(STYLE_DEFAULTS, key)) config[key] = frame.config[key]
-        })
+        applyPushedStyle(frame.config)
         if (previewOverride) applyPreviewStyle(previewOverride)
         applyConfig()
         draw()
@@ -353,7 +380,10 @@
       }
     }
 
-    socket.onclose = function () { setTimeout(connect, 3000) }
+    socket.onclose = function () {
+      if (heartbeat) { clearInterval(heartbeat); heartbeat = null }
+      setTimeout(connect, 3000)
+    }
     socket.onerror = function () { try { socket.close() } catch (error) {} }
   }
 

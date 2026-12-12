@@ -960,17 +960,22 @@
       live.push(row)
       if (row.classList.contains('gift')) gifts.push(row)
     }
-    // Chat rows go first, oldest first, so the list stays at its limit. Gifts are
-    // capped separately so a burst cannot crowd out every chat message.
-    var chatCount = live.length - gifts.length
-    var over = chatCount - (config.max - gifts.length)
-    for (var i = 0; i < live.length && over > 0; i++) {
-      if (live[i].classList.contains('gift')) continue
-      retire(live[i])
+    // Gifts are capped first, and one chat slot is always reserved. The chat
+    // budget below is "max minus the gifts that stay", so counting a gift that
+    // is about to be retired (or letting gifts take every slot) retired fresh
+    // comments the moment they arrived.
+    var giftKeep = Math.min(GIFT_KEEP, Math.max(0, config.max - 1))
+    while (gifts.length > giftKeep) retire(gifts.shift())
+    // Then chat rows, oldest first, so the list stays at its limit.
+    var chatRows = []
+    for (var j = 0; j < live.length; j++) {
+      if (!live[j].classList.contains('gift')) chatRows.push(live[j])
+    }
+    var over = chatRows.length - Math.max(0, config.max - giftKeep)
+    for (var k = 0; k < chatRows.length && over > 0; k++) {
+      retire(chatRows[k])
       over--
     }
-    // Then the oldest gifts, if there are more of them than are worth keeping.
-    while (gifts.length > GIFT_KEEP) retire(gifts.shift())
   }
 
   function retire(row) {
@@ -1076,6 +1081,8 @@
 
   function open(roomId) {
     var socket
+    var heartbeat = null
+    var lastSeen = Date.now()
     try {
       socket = socketFor(config.baseUrl, roomId)
     } catch (error) {
@@ -1084,12 +1091,27 @@
       return
     }
 
+    // A socket can be half-open: the network dropped but neither `error` nor
+    // `close` fired yet, so the overlay would sit frozen for the rest of the
+    // stream. The backend answers `ping` with `pong`, so silence for longer
+    // than a few beats is evidence enough to close it and let onclose retry.
+    function beat() {
+      if (Date.now() - lastSeen > 45000) {
+        try { socket.close() } catch (error) {}
+        return
+      }
+      try { socket.send(JSON.stringify({ type: 'ping' })) } catch (error) {}
+    }
+
     socket.onopen = function () {
       debugLog('websocket open')
       say('connected to ' + config.username)
+      lastSeen = Date.now()
+      heartbeat = setInterval(beat, 15000)
     }
 
     socket.onmessage = function (event) {
+      lastSeen = Date.now()
       var frame
       try {
         frame = JSON.parse(event.data)
@@ -1127,7 +1149,9 @@
       // not a message in a conversation, and holding it behind twenty queued
       // comments would bury the one thing everyone looks up for.
       if (frame.type === 'gift') {
-        renderGift(frame.user, frame.giftName, frame.count, frame.value, frame.userId, frame.giftImage)
+        // The Rust backend names the diamond value `diamonds`; older bridges
+        // used `value`. Both are the same number to this page.
+        renderGift(frame.user, frame.giftName, frame.count, frame.diamonds != null ? frame.diamonds : frame.value, frame.userId, frame.giftImage)
         return
       }
       // A membership is an event too, and it was reaching this page and being
@@ -1163,6 +1187,7 @@
     socket.onclose = function () {
       debugLog('websocket closed; retrying in 3 seconds')
       say('socket closed, retrying')
+      if (heartbeat) { clearInterval(heartbeat); heartbeat = null }
       setTimeout(connect, 3000)
     }
 

@@ -485,8 +485,17 @@ export default function OverlayBuilder({
     }
   }, [])
 
-  const room = rooms.find((candidate) => candidate.username === wanted || candidate.id === wanted)
+  const room = rooms.find(
+    (candidate) =>
+      candidate.username.toLowerCase() === wanted.toLowerCase() || candidate.id === wanted,
+  )
   const selected = room?.id ?? ''
+
+  // One config shared by the four customizers on this page. Each hook merges its
+  // own fields into this object before saving; with a copy per hook, saving one
+  // overlay would write the others' stale values back over a save that landed
+  // first. Hooks still run per overlay so each keeps its own typed style.
+  const sharedBase = useRef<Record<string, unknown>>({})
 
   /**
    * Read a room's saved styling, falling back to whatever the link carried.
@@ -532,6 +541,7 @@ export default function OverlayBuilder({
     fallback: OVERLAY_DEFAULT_STYLE,
     read: readChat,
     write: chatStyleToStored,
+    sharedBase,
   })
 
   const board = usePersistedStyle({
@@ -539,6 +549,7 @@ export default function OverlayBuilder({
     fallback: BOARD_DEFAULT_STYLE,
     read: readBoard,
     write: boardStyleToStored,
+    sharedBase,
   })
 
   const cat = usePersistedStyle({
@@ -546,6 +557,7 @@ export default function OverlayBuilder({
     fallback: CAT_DEFAULT_STYLE,
     read: readCat,
     write: catStyleToStored,
+    sharedBase,
   })
 
   const likes = usePersistedStyle({
@@ -553,6 +565,7 @@ export default function OverlayBuilder({
     fallback: LIKE_TARGET_DEFAULT_STYLE,
     read: readLikeTarget,
     write: likeTargetStyleToStored,
+    sharedBase,
   })
 
   // The customizer on screen, so the one Save button and its status belong to

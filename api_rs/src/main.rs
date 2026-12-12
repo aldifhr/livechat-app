@@ -36,6 +36,15 @@ async fn fetch_watching(room_id: &str) -> Option<i64> {
 type Clients = Arc<Mutex<HashMap<String, Vec<mpsc::UnboundedSender<String>>>>>;
 type Watchers = Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>;
 
+/// Ceiling on rooms the unauthenticated connect route may create.
+///
+/// OBS cannot carry a credential, so `/api/room-connect-by-username` has to stay
+/// open, but it does not have to be an unbounded write. The old bridge capped
+/// auto-created rooms at 20 and the Rust port dropped the cap; this restores the
+/// same quota. It is not a rate limit: connecting to a room that already exists
+/// is never refused, however many calls arrive.
+const AUTO_ROOM_QUOTA: i64 = 20;
+
 #[derive(Clone)]
 struct AppState {
     pool: Pool,
@@ -175,7 +184,6 @@ impl AppState {
     async fn log(&self, level: &str, source: &str, message: &str) {
         // A watcher retrying every minute must not flood the log with the same
         // line. Only a change of message is worth another row.
-        let key = format!("{source}:{message}");
         {
             let mut seen = self.last_logs.lock().await;
             if seen.get(source) == Some(&message.to_string()) { return }
@@ -207,6 +215,9 @@ fn room_json(row: &tokio_postgres::Row) -> Value {
         "statusMessage": row.get::<_, String>("status_message"),
         "viewers": row.get::<_, i32>("viewers"),
         "desired": get_bool("desired"),
+        // Optional on purpose: the column may be null for a room that has never
+        // connected, and `session` reads it to report how long this live has run.
+        "session_start": row.try_get::<_, Option<i64>>("session_start").ok().flatten(),
     })
 }
 
@@ -257,7 +268,10 @@ fn arg<'a>(args: &'a Value, key: &str) -> &'a str {
 }
 
 async fn rpc(state: &AppState, path: &str, args: &Value) -> Result<Value, StatusCode> {
-    let public = matches!(path, "rooms:publicList" | "events:health" | "rooms:create");
+    // `rooms:create` is deliberately absent: it is a write, every caller that
+    // uses it (the dashboard gateway, the bench) sends the token, and leaving it
+    // open let anyone with the backend URL fill the database with rooms.
+    let public = matches!(path, "rooms:publicList" | "events:health");
     if !public && !state.authorized(None, Some(args)) {
         return Err(StatusCode::UNAUTHORIZED);
     }
@@ -277,6 +291,8 @@ async fn rpc(state: &AppState, path: &str, args: &Value) -> Result<Value, Status
         }
         "rooms:get" | "rooms:getByExternal" => {
             let key = if path == "rooms:get" { "roomId" } else { "externalId" };
+            // `room` checks out its own connection; release this one first.
+            drop(conn);
             Ok(state.room(arg(args, key)).await.unwrap_or_else(|| json!({"notFound": true})))
         }
         "rooms:create" => {
@@ -305,6 +321,8 @@ async fn rpc(state: &AppState, path: &str, args: &Value) -> Result<Value, Status
             conn.execute("UPDATE rooms SET config=$2::jsonb WHERE id=$1",
                 &[&room_id, &args.get("config").cloned().unwrap_or_else(|| json!({}))])
                 .await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            // The broadcast reads the room back through its own connection.
+            drop(conn);
             if let Some(room) = state.room(&room_id).await {
                 let frame = json!({"type":"config","config":page_config(room.get("config").unwrap_or(&json!({})))});
                 state.broadcast(&room_id, frame).await;
@@ -325,20 +343,22 @@ async fn rpc(state: &AppState, path: &str, args: &Value) -> Result<Value, Status
             let username = arg(args, "username").trim_start_matches('@');
             let rows = conn.query("SELECT id FROM rooms WHERE lower(username)=lower($1) ORDER BY created_at LIMIT 1", &[&username])
                 .await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            let id = if let Some(row) = rows.first() {
-                row.get::<_, String>("id")
+            let (id, created) = if let Some(row) = rows.first() {
+                (row.get::<_, String>("id"), false)
             } else {
                 let id = uuid::Uuid::new_v4().to_string();
                 conn.execute("INSERT INTO rooms(id,name,username,provider,config,created_at) VALUES($1,$2,$3,$4,$5::jsonb,$6)",
                     &[&id, &username, &username, &if arg(args,"provider").is_empty() { "tiktok" } else { arg(args,"provider") },
                       &json!({}), &now_ms()]).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-                id
+                (id, true)
             };
-            Ok(json!({"id": id, "created": true}))
+            Ok(json!({"id": id, "created": created}))
         }
         "rooms:setStatus" => {
             let mut fields = args.clone();
             fields.as_object_mut().map(|m| { m.remove("token"); m.remove("roomId"); });
+            // `set_status` checks out its own connection.
+            drop(conn);
             state.set_status(arg(args, "roomId"), fields).await;
             Ok(json!({"ok": true}))
         }
@@ -348,23 +368,36 @@ async fn rpc(state: &AppState, path: &str, args: &Value) -> Result<Value, Status
                 .await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             Ok(json!({"ok": true}))
         }
-        "rooms:getSession" => session(&state, arg(args, "roomId")).await,
+        "rooms:getSession" => { drop(conn); session(&state, arg(args, "roomId")).await }
         "rooms:analytics" => {
-            let rooms = conn.query("SELECT * FROM rooms ORDER BY created_at", &[]).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let provider = arg(args, "provider").to_string();
+            let rows = conn.query("SELECT * FROM rooms ORDER BY created_at", &[]).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            // `session` checks out its own connection per room; this one is
+            // released before the loop so the two never overlap.
+            drop(conn);
             let mut out = Vec::new();
-            let (mut total_viewers, mut total_peak, mut total_diamonds) = (0i64, 0i64, 0i64);
-            for row in rooms {
+            let (mut total_viewers, mut total_peak, mut total_diamonds, mut total_events) = (0i64, 0i64, 0i64, 0i64);
+            for row in rows {
                 let room = room_json(&row);
-                let id = room.get("id").and_then(Value::as_str).unwrap_or("");
-                let s = session(&state, id).await?;
+                if !provider.is_empty()
+                    && room.get("provider").and_then(Value::as_str).unwrap_or("tiktok") != provider.as_str()
+                {
+                    continue
+                }
+                let id = room.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                let s = session(&state, &id).await?;
                 let viewers = s.get("viewers").and_then(Value::as_i64).unwrap_or(0);
                 let peak = s.get("peak_viewers").and_then(Value::as_i64).unwrap_or(0);
                 let diamonds = s.get("total_diamonds").and_then(Value::as_i64).unwrap_or(0);
+                // The session already counted every kind; summing them is the
+                // event total without a second query.
+                let events = s.get("totals").and_then(Value::as_object)
+                    .map(|totals| totals.values().filter_map(Value::as_i64).sum::<i64>())
+                    .unwrap_or(0);
                 total_viewers += viewers;
                 total_peak += peak;
                 total_diamonds += diamonds;
-                let events = conn.query_one("SELECT count(*)::bigint AS n FROM events WHERE room_id=$1", &[&id])
-                    .await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?.get::<_, i64>("n");
+                total_events += events;
                 out.push(json!({
                     "id": id, "username": room.get("username"), "connected": room.get("connected"),
                     "viewers": viewers, "peak_viewers": peak, "total_diamonds": diamonds,
@@ -372,8 +405,6 @@ async fn rpc(state: &AppState, path: &str, args: &Value) -> Result<Value, Status
                 }));
             }
             let total_rooms = out.len() as i64;
-            let total_events = conn.query_one("SELECT count(*)::bigint AS n FROM events", &[])
-                .await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?.get::<_, i64>("n");
             Ok(json!({
                 "total_rooms": total_rooms, "total_viewers": total_viewers,
                 "total_peak_viewers": total_peak, "total_diamonds": total_diamonds,
@@ -389,22 +420,44 @@ async fn rpc(state: &AppState, path: &str, args: &Value) -> Result<Value, Status
             Ok(json!({"rooms": rooms, "events": events, "logs": logs}))
         }
         "events:listLogs" => {
-            let limit = args.get("limit").and_then(Value::as_i64).unwrap_or(200).clamp(1, 500) as i64;
-            let rows = conn.query("SELECT * FROM logs ORDER BY created_at DESC LIMIT $1", &[&limit])
+            let limit = args.get("limit").and_then(Value::as_i64).unwrap_or(200).clamp(1, 500) as usize;
+            let level = arg(args, "level");
+            let q = arg(args, "q").to_lowercase();
+            // A level is a floor, not a match: `warning` means warnings and up.
+            let rank = |value: &str| match value {
+                "debug" => 0, "info" => 1, "warning" => 2, "error" => 3, "critical" => 4, _ => 1,
+            };
+            let min = rank(if level.is_empty() { "info" } else { level });
+            // The ring is 500 rows, so filtering here rather than in SQL keeps
+            // one statement and matches the old query's semantics exactly.
+            let rows = conn.query("SELECT * FROM logs ORDER BY created_at DESC LIMIT 500", &[])
                 .await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            let entries: Vec<Value> = rows.iter().map(|r| {
+            let matched: Vec<Value> = rows.iter().filter_map(|r| {
+                let row_level = r.get::<_, String>("level");
+                if rank(row_level.as_str()) < min { return None }
+                let message = r.get::<_, String>("message");
+                let source = r.get::<_, String>("source");
+                if !q.is_empty()
+                    && !message.to_lowercase().contains(q.as_str())
+                    && !source.to_lowercase().contains(q.as_str())
+                {
+                    return None
+                }
                 let ms = r.get::<_, i64>("created_at");
                 let at = DateTime::<Utc>::from_timestamp_millis(ms)
                     .map(|d| d.to_rfc3339()).unwrap_or_default();
-                json!({
+                Some(json!({
                     "at": at, "createdAt": ms,
-                    "level": r.get::<_,String>("level"), "source": r.get::<_,String>("source"),
-                    "message": r.get::<_,String>("message"),
-                })
+                    "level": row_level, "source": source, "message": message,
+                }))
             }).collect();
-            Ok(json!({"capacity":500,"total":entries.len(),"entries":entries}))
+            let total = matched.len();
+            let entries: Vec<Value> = matched.into_iter().take(limit).collect();
+            Ok(json!({"capacity":500,"total":total,"entries":entries}))
         }
         "events:appendLog" => {
+            // `log` checks out its own connection.
+            drop(conn);
             state.log("info", arg(args, "source"), arg(args, "message")).await;
             Ok(json!({"ok": true}))
         }
@@ -446,8 +499,17 @@ async fn rpc(state: &AppState, path: &str, args: &Value) -> Result<Value, Status
 }
 
 async fn session(state: &AppState, room_id: &str) -> Result<Value, StatusCode> {
+    // One connection for the whole read. The room lookup used to go through
+    // `state.room()`, which checked out a second connection while this one was
+    // held; enough concurrent sessions could exhaust the pool.
     let conn = state.conn().await?;
-    let room = state.room(room_id).await.unwrap_or_else(|| json!({}));
+    let room = conn
+        .query_opt("SELECT * FROM rooms WHERE id=$1", &[&room_id])
+        .await
+        .ok()
+        .flatten()
+        .map(|row| room_json(&row))
+        .unwrap_or_else(|| json!({}));
     let connected = room.get("connected").and_then(Value::as_bool).unwrap_or(false);
     let totals = conn.query("SELECT kind, count(*)::bigint AS n FROM events WHERE room_id=$1 GROUP BY kind", &[&room_id])
         .await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -458,10 +520,13 @@ async fn session(state: &AppState, room_id: &str) -> Result<Value, StatusCode> {
     let (peak, diamonds, viewers) = stats.map(|s| (
         s.get::<_,i32>("peak_viewers"), s.get::<_,i32>("total_diamonds"), s.get::<_,i32>("last_viewers"),
     )).unwrap_or((0, 0, 0));
-    let start = room.get("session_start").and_then(Value::as_i64).unwrap_or(now_ms());
+    let start = room.get("session_start").and_then(Value::as_i64);
     Ok(json!({
         "connected": connected,
-        "live_seconds": if connected { (now_ms() - start).max(0) / 1000 } else { 0 },
+        // Measured from the start whenever there is one: a live that just ended
+        // still has a length worth reading, which is why this is not gated on
+        // `connected`.
+        "live_seconds": start.map(|s| (now_ms() - s).max(0) / 1000),
         "peak_viewers": peak, "peak_viewers_age": Value::Null,
         "repeats": {}, "topGifters": [], "total_diamonds": diamonds,
         "totals": Value::Object(map), "viewers": viewers, "viewers_age": Value::Null,
@@ -528,11 +593,14 @@ async fn watch(state: AppState, room_id: String, username: String) {
                 next = stream.next_event() => match next { Ok(e) => e, Err(_) => break },
                 _ = info_ticker.tick() => {
                     if let Some(rid) = &live_room {
-                        if let Some(count) = fetch_watching(rid).await {
-                            if count != last_viewers {
+                        // Bounded: a hung request to TikTok must not freeze this
+                        // room's chat while the event loop waits on it.
+                        match tokio::time::timeout(Duration::from_secs(10), fetch_watching(rid)).await {
+                            Ok(Some(count)) if count != last_viewers => {
                                 last_viewers = count;
                                 state.persist(&room_id, "viewers", json!({"type":"viewers","count":count}), None).await;
                             }
+                            _ => {}
                         }
                     }
                     continue;
@@ -548,9 +616,26 @@ async fn watch(state: AppState, room_id: String, username: String) {
                 }
                 TikTokLiveEvent::Gift(msg) => {
                     let user = user_frame(&msg.user);
+                    let gift_name = msg.gift_details.as_ref()
+                        .map(|details| details.gift_name.clone())
+                        .unwrap_or_default();
+                    let gift_image = msg.gift_details.as_ref()
+                        .and_then(|details| details.gift_image.as_ref())
+                        .and_then(|image| image.url_list.first())
+                        .cloned()
+                        .unwrap_or_default();
+                    // A combo gift's diamond_total is cumulative over the whole
+                    // streak, so only the frame that ends it carries the total;
+                    // adding every frame would multiply the same diamonds.
+                    let diamonds = if msg.is_combo_gift() {
+                        if msg.is_streak_over() { msg.diamond_total() } else { 0 }
+                    } else {
+                        msg.diamond_total()
+                    };
                     let frame = json!({"type":"gift","user":user.get("user"),"userId":user.get("userId"),
                                        "avatar":user.get("avatar"),"giftId":msg.gift_id,
-                                       "count":msg.combo_count.max(1),"diamonds":0});
+                                       "giftName":gift_name,"giftImage":gift_image,
+                                       "count":msg.combo_count.max(1),"diamonds":diamonds});
                     state.persist(&room_id, "gift", frame, Some(&user)).await;
                 }
                 TikTokLiveEvent::Join(msg) => {
@@ -561,7 +646,8 @@ async fn watch(state: AppState, room_id: String, username: String) {
                 TikTokLiveEvent::Like(msg) => {
                     let user = user_frame(&msg.user);
                     state.persist(&room_id, "like", json!({"type":"like","user":user.get("user"),
-                        "userId":user.get("userId"),"avatar":user.get("avatar"),"count":1}), Some(&user)).await;
+                        "userId":user.get("userId"),"avatar":user.get("avatar"),
+                        "count":msg.like_count.max(1),"totalLikes":msg.total_like_count}), Some(&user)).await;
                 }
                 TikTokLiveEvent::Connected { room_id: rid } => live_room = Some(rid),
                 TikTokLiveEvent::RoomUserSeq(seq) => {
@@ -572,7 +658,14 @@ async fn watch(state: AppState, room_id: String, username: String) {
                         live_room = seq.common.as_ref().map(|c| c.room_id.to_string());
                     }
                 }
-                TikTokLiveEvent::Disconnected | TikTokLiveEvent::LiveEnded(_) => break,
+                TikTokLiveEvent::LiveEnded(_) => {
+                    // The live finished rather than the socket dropping: name it,
+                    // so the badge and the room picker can tell the two apart.
+                    state.set_status(&room_id, json!({"connected":false,"liveEnded":true,
+                        "message":format!("@{username}'s live ended")})).await;
+                    break
+                }
+                TikTokLiveEvent::Disconnected => break,
                 _ => {}
             }
         }
@@ -619,6 +712,14 @@ async fn connect_by_username(State(state): State<AppState>, body: Json<Value>) -
     let id = if let Some(row) = rows.first() {
         row.get::<_, String>("id")
     } else {
+        // Unauthenticated callers may only grow the store up to the quota.
+        let count = conn.query_one("SELECT count(*)::bigint AS n FROM rooms", &[])
+            .await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .get::<_, i64>("n");
+        if count >= AUTO_ROOM_QUOTA {
+            eprintln!("connect_by_username refused @{username}: room quota reached");
+            return Err(StatusCode::TOO_MANY_REQUESTS)
+        }
         let id = uuid::Uuid::new_v4().to_string();
         if let Err(e) = conn.execute("INSERT INTO rooms(id,name,username,provider,config,created_at) VALUES($1,$2,$3,$4,$5::jsonb,$6)",
             &[&id, &username, &username, &"tiktok", &json!({}), &now_ms()]).await {
@@ -627,6 +728,9 @@ async fn connect_by_username(State(state): State<AppState>, body: Json<Value>) -
         }
         id
     };
+    // `connect_room` writes the room and starts the watcher on its own
+    // connection; this one is done.
+    drop(conn);
     connect_room(&state, &id, &username).await;
     Ok(Json(json!({"room_id":id,"status":"connecting","username":username,"provider":"tiktok"})))
 }
@@ -672,7 +776,9 @@ async fn socket_loop(state: AppState, mut socket: WebSocket, room: Value, room_i
                             match frame.get("type").and_then(Value::as_str) {
                                 Some("ping") => { let _ = socket.send(Message::Text("{\"type\":\"pong\"}".into())).await; }
                                 Some("topChatters") => {
-                                    if let Ok(chatters) = rpc(&state, "events:topChatters", &json!({"limit":10,"token":state.token.clone()})).await {
+                                    // The room is the whole point of the query; without it the
+                                    // backend filtered on an empty id and always answered [].
+                                    if let Ok(chatters) = rpc(&state, "events:topChatters", &json!({"limit":10,"roomId":room_id.clone(),"token":state.token.clone()})).await {
                                         let _ = socket.send(Message::Text(json!({"type":"topChatters","chatters":chatters}).to_string().into())).await;
                                     }
                                 }

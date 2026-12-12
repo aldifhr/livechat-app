@@ -290,6 +290,25 @@
     applyConfig()
   }
 
+  /**
+   * A style pushed by the backend for this room.
+   *
+   * The frame is the room's whole style, so a missing key means "default", not
+   * "keep". Every value is still checked before it is used: a bad one reaching
+   * `config.max` made `items.slice(0, config.max)` return nothing on every poll,
+   * which looked like a board with no chatters rather than a broken setting.
+   */
+  function applyPushedStyle(style) {
+    config.size = Number.isFinite(style.size) ? Math.max(8, Math.min(96, style.size)) : STYLE_DEFAULTS.size
+    config.max = Number.isFinite(style.max) ? Math.max(1, Math.min(50, Math.round(style.max))) : STYLE_DEFAULTS.max
+    config.bg = Number.isFinite(style.background) ? Math.max(0, Math.min(1, style.background)) : STYLE_DEFAULTS.background
+    config.nameColour = typeof style.nameColour === 'string' && style.nameColour ? style.nameColour : STYLE_DEFAULTS.nameColour
+    config.textColour = typeof style.textColour === 'string' && style.textColour ? style.textColour : STYLE_DEFAULTS.textColour
+    config.font = typeof style.font === 'string' && style.font ? style.font : STYLE_DEFAULTS.font
+    config.title = typeof style.title === 'string' ? style.title : STYLE_DEFAULTS.title
+    config.titleColour = typeof style.titleColour === 'string' && style.titleColour ? style.titleColour : STYLE_DEFAULTS.titleColour
+  }
+
   window.addEventListener('message', function (event) {
     var parentOrigin = ''
     try { parentOrigin = new URL(document.referrer).origin } catch (_) {}
@@ -359,7 +378,7 @@
 
       var name = document.createElement('span')
       name.className = 'board-name'
-      name.textContent = String(chatter.nickname || chatter.user || 'Someone')
+      name.textContent = String(chatter.name || chatter.nickname || chatter.user || 'Someone')
 
       var count = document.createElement('span')
       count.className = 'board-count'
@@ -436,6 +455,24 @@
 
   var socket = null
   var pollTimer = null
+  var heartbeat = null
+  var lastSeen = 0
+
+  /**
+   * Keep a half-open socket from freezing the board.
+   *
+   * `onclose` is the only place that reconnects, and a connection that died
+   * without a FIN (NAT timeout, network blip) fires neither `error` nor `close`.
+   * The backend answers `ping` with `pong`, so continued silence is evidence
+   * the socket is dead; closing it lets the close handler retry.
+   */
+  function beat() {
+    if (Date.now() - lastSeen > 45000) {
+      try { socket.close() } catch (error) {}
+      return
+    }
+    try { socket.send(JSON.stringify({ type: 'ping' })) } catch (error) {}
+  }
 
   /**
    * Ask the backend for the current ranking.
@@ -467,9 +504,12 @@
       say('connected to ' + config.username)
       pollBoard()
       pollTimer = setInterval(pollBoard, config.poll)
+      lastSeen = Date.now()
+      heartbeat = setInterval(beat, 15000)
     }
 
     socket.onmessage = function (event) {
+      lastSeen = Date.now()
       var frame
       try {
         frame = JSON.parse(event.data)
@@ -486,14 +526,7 @@
       // from any link that carried its own parameters.
       if (frame.type === 'config' && frame.config) {
         if (Object.keys(frame.config).length === 0) return
-        Object.keys(STYLE_DEFAULTS).forEach(function (key) {
-          config[key === 'background' ? 'bg' : key] = STYLE_DEFAULTS[key]
-        })
-        Object.keys(frame.config).forEach(function (key) {
-          if (frame.config[key] === undefined || frame.config[key] === null) return
-          if (key === 'background') config.bg = frame.config[key]
-          else if (Object.prototype.hasOwnProperty.call(STYLE_DEFAULTS, key)) config[key] = frame.config[key]
-        })
+        applyPushedStyle(frame.config)
         if (previewOverride) applyPreviewStyle(previewOverride)
         applyConfig()
         say('style updated')
@@ -514,6 +547,7 @@
       say('socket closed, retrying')
       clearInterval(pollTimer)
       pollTimer = null
+      if (heartbeat) { clearInterval(heartbeat); heartbeat = null }
       setTimeout(connect, 3000)
     }
 

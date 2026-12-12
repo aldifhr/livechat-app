@@ -75,6 +75,10 @@ export function useRoomEvents(
     if (!roomId || !backendOrigin) return
     let disposed = false
     let reconnect: number | null = null
+    // The socket currently open (or opening), so teardown can close it. Without
+    // this the connection survived unmount and a room switch: the old page's
+    // frames kept arriving through the handler it had already left behind.
+    let socket: WebSocket | null = null
 
     const base = backendOrigin.replace(/\/+$/, '').replace(/^http/, 'ws')
     const url = `${base}/ws/overlay/${encodeURIComponent(roomId)}`
@@ -82,7 +86,9 @@ export function useRoomEvents(
     function connect() {
       if (disposed) return
       const ws = new WebSocket(url)
+      socket = ws
       ws.onmessage = (event) => {
+        if (disposed) return
         try {
           const frame: unknown = JSON.parse(event.data)
           if (isOverlayFrame(frame)) handlerRef.current(frame)
@@ -92,6 +98,7 @@ export function useRoomEvents(
         }
       }
       ws.onclose = () => {
+        if (socket === ws) socket = null
         if (!disposed) reconnect = window.setTimeout(connect, 3000)
       }
       ws.onerror = () => {
@@ -107,6 +114,14 @@ export function useRoomEvents(
     return () => {
       disposed = true
       if (reconnect !== null) window.clearTimeout(reconnect)
+      if (socket) {
+        try {
+          socket.close()
+        } catch {
+          // Nothing to do: the socket is already gone.
+        }
+        socket = null
+      }
     }
   }, [backendOrigin, roomId])
 }

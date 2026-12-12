@@ -18,7 +18,7 @@
   .live-name{font-size:calc(30px * var(--s,1));font-weight:600;color:#262626;line-height:1.1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .live-time{margin-left:auto;font-size:calc(26px * var(--s,1));color:#707070;flex:none}
   .live-text{margin-top:calc(4px * var(--s,1));font-size:calc(34px * var(--s,1));line-height:1.2;color:#262626;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  #live-note{position:absolute;left:3.7037%;top:77.5%;width:92.5926%;font-size:calc(24px * var(--s,1));color:#707070;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-family:Segoe UI,Roboto,Inter,Arial,DejaVu Sans,sans-serif}
+  #live-note{position:absolute;z-index:2;background:#fff;left:3.7037%;top:77.5%;width:92.5926%;font-size:calc(24px * var(--s,1));color:#707070;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-family:Segoe UI,Roboto,Inter,Arial,DejaVu Sans,sans-serif}
 </style>
 </head>
 <body>
@@ -195,7 +195,10 @@
     }
   })
 
-  // ---- jam status bar mengikuti waktu perangkat ----
+  // ---- jam status bar mengikuti waktu WIB ----
+  // Both clocks (status bar and chat cards) are pinned to Asia/Jakarta: the
+  // overlay belongs to the streamer, and two clocks in two time zones on one
+  // page disagree on any machine that is not set to WIB.
   var clockText = document.querySelector('[data-k="time"]')
   function tickClock() {
     if (!clockText || !clockText.hasAttribute('data-live')) return
@@ -237,7 +240,7 @@
   var resolved = null, retry = null
 
   function say(t) { note.textContent = t }
-  function clock() { return new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }) }
+  function clock() { return new Date().toLocaleTimeString('id-ID', { timeZone: 'Asia/Jakarta', hour: '2-digit', minute: '2-digit', hour12: false }) }
   function initial(n) { return (Array.from(n)[0] || '?').toUpperCase() }
 
   function addCard(frame) {
@@ -276,14 +279,26 @@
 
   function openSocket(id) {
     var ws
+    var heartbeat = null
+    var lastSeen = Date.now()
     try { ws = new WebSocket(base.replace(/^http/, 'ws') + '/ws/overlay/' + encodeURIComponent(id)) }
     catch (e) { say('URL backend tidak valid: ' + e.message); later(5000); return }
-    ws.onopen = function () { say('') }
+    // A half-open socket fires neither error nor close. The backend answers
+    // ping with pong, so silence for a few beats means close it and retry.
+    function beat() {
+      if (Date.now() - lastSeen > 45000) { try { ws.close() } catch (e) {}; return }
+      try { ws.send(JSON.stringify({ type: 'ping' })) } catch (e) {}
+    }
+    ws.onopen = function () { say(''); lastSeen = Date.now(); heartbeat = setInterval(beat, 15000) }
     ws.onmessage = function (ev) {
+      lastSeen = Date.now()
       var fr; try { fr = JSON.parse(ev.data) } catch (e) { return }
       if (fr && fr.type === 'comment') push(fr)
     }
-    ws.onclose = function () { say('koneksi putus, menyambung ulang…'); later(3000) }
+    ws.onclose = function () {
+      if (heartbeat) { clearInterval(heartbeat); heartbeat = null }
+      say('koneksi putus, menyambung ulang…'); later(3000)
+    }
     ws.onerror = function () {}
   }
 
