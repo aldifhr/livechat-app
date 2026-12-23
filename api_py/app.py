@@ -46,6 +46,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 DATABASE_URL = os.environ.get("STREAMKIT_DB_URL", "postgresql://streamkit@localhost/streamkit")
 API_TOKEN = os.environ.get("STREAMKIT_TOKEN", "").strip()
 PORT = int(os.environ.get("STREAMKIT_PY_PORT", "8004"))
+AUTO_ROOM_QUOTA = 20
 
 pool: ConnectionPool | None = None
 
@@ -162,6 +163,7 @@ def room_dict(r: dict) -> dict:
         "statusMessage": r["status_message"] or "Offline",
         "viewers": r["viewers"] or 0,
         "desired": bool(r["desired"]),
+        "session_start": r.get("session_start"),
     }
 
 
@@ -410,12 +412,16 @@ class Watcher:
             if not info["user"] or not gift:
                 return
             name = str(getattr(gift, "name", "") or "Gift")
-            diamonds = int(getattr(gift, "diamond_count", 0) or 0)
-            count = int(getattr(event, "combo_count", 1) or 1)
+            image = getattr(gift, "image", None)
+            urls = getattr(image, "url_list", None) if image else None
+            gift_image = urls[0] if urls else ""
+            diamonds_per = int(getattr(gift, "diamond_count", 0) or 0)
+            count = int(getattr(event, "repeat_count", 0) or getattr(event, "combo_count", 1) or 1)
+            repeat_end = int(getattr(event, "repeat_end", 1) or 0)
             await persist_and_broadcast(self.room_id, "gift", {
-                "type": "gift", **info, "giftName": name,
+                "type": "gift", **info, "giftName": name, "giftImage": gift_image,
                 "giftId": int(getattr(gift, "id", 0) or 0),
-                "count": count, "diamonds": diamonds * count,
+                "count": count, "diamonds": diamonds_per * count if repeat_end else 0,
             }, info)
 
         @client.on(JoinEvent)
@@ -430,7 +436,8 @@ class Watcher:
             if info["user"]:
                 await persist_and_broadcast(self.room_id, "like", {
                     "type": "like", **info,
-                    "count": int(getattr(event, "like_count", 1) or 1),
+                    "count": int(getattr(event, "count", 0) or getattr(event, "like_count", 1) or 1),
+                    "totalLikes": int(getattr(event, "total", 0) or 0),
                 }, info)
 
         @client.on(FollowEvent)
@@ -550,10 +557,10 @@ def session_for(room_id: str) -> dict:
         "SELECT kind, count(*) AS n FROM events WHERE room_id=%s GROUP BY kind", (room_id,)
     )
     totals = {r["kind"]: int(r["n"]) for r in rows}
-    start = room.get("session_start") or session.get("updated_at") or now_ms()
+    start = room.get("session_start")
     return {
         "connected": bool(room.get("connected")),
-        "live_seconds": max(0, (now_ms() - int(start)) // 1000) if room.get("connected") else 0,
+        "live_seconds": max(0, (now_ms() - int(start)) // 1000) if start is not None else None,
         "peak_viewers": int(session.get("peak_viewers") or 0),
         "peak_viewers_age": None,
         "repeats": {},
@@ -605,7 +612,7 @@ def trigger_frame(args: dict) -> dict:
 
 # ------------------------------------------------------------------------- RPC
 def rpc(name: str, args: dict, request: Request) -> Any:
-    public = {"rooms:publicList", "events:health", "rooms:create"}
+    public = {"rooms:publicList", "events:health"}
     if name not in public and not authorized(request, args):
         raise HTTPException(401, "Invalid or missing token")
 
@@ -676,24 +683,27 @@ def rpc(name: str, args: dict, request: Request) -> Any:
     if name == "rooms:getSession":
         return session_for(str(args.get("roomId")))
     if name == "rooms:analytics":
+        provider = str(args.get("provider") or "")
         rooms = [room_dict(r) for r in all_rows("SELECT * FROM rooms ORDER BY created_at")]
         entries = []
-        total_viewers = total_peak = total_diamonds = 0
+        total_viewers = total_peak = total_diamonds = total_events = 0
         for r in rooms:
+            if provider and r["provider"] != provider:
+                continue
             s = session_for(r["id"])
             viewers = int(s.get("viewers") or 0)
             peak = int(s.get("peak_viewers") or 0)
             diamonds = int(s.get("total_diamonds") or 0)
+            events = sum(int(n) for n in (s.get("totals") or {}).values())
             total_viewers += viewers
             total_peak += peak
             total_diamonds += diamonds
+            total_events += events
             entries.append({
                 "id": r["id"], "username": r["username"], "connected": r["connected"],
                 "viewers": viewers, "peak_viewers": peak, "total_diamonds": diamonds,
-                "events": sum(int(n) for n in (s.get("totals") or {}).values()),
-                "live_seconds": s.get("live_seconds"),
+                "events": events, "live_seconds": s.get("live_seconds"),
             })
-        total_events = len(all_rows("SELECT id FROM events"))
         return {"total_rooms": len(entries), "total_viewers": total_viewers,
                 "total_peak_viewers": total_peak, "total_diamonds": total_diamonds,
                 "total_events": total_events, "rooms": entries, "topGifters": []}
@@ -709,17 +719,20 @@ def rpc(name: str, args: dict, request: Request) -> Any:
                 "logs": len(all_rows("SELECT id FROM logs"))}
     if name == "events:listLogs":
         limit = max(1, min(int(args.get("limit") or 200), 500))
-        rows = all_rows("SELECT * FROM logs ORDER BY created_at DESC LIMIT %s", (limit,))
-        if args.get("level"):
-            rows = [r for r in rows if r["level"] == args["level"]]
-        if args.get("q"):
-            needle = str(args["q"]).lower()
-            rows = [r for r in rows if needle in (r["message"] + r["source"]).lower()]
-        return {"capacity": 500, "total": len(rows), "entries": [
+        rows = all_rows("SELECT * FROM logs ORDER BY created_at DESC LIMIT 500")
+        rank = {"debug": 0, "info": 1, "warning": 2, "error": 3, "critical": 4}
+        min_rank = rank.get(str(args.get("level") or "info"), 1)
+        needle = str(args.get("q") or "").lower()
+        matched = [
+            r for r in rows
+            if rank.get(r["level"], 1) >= min_rank
+            and (not needle or needle in (r["message"] + r["source"]).lower())
+        ]
+        return {"capacity": 500, "total": len(matched), "entries": [
             {"level": r["level"], "source": r["source"], "message": r["message"],
              "createdAt": r["created_at"],
              "at": datetime.fromtimestamp(int(r["created_at"]) / 1000, tz=timezone.utc).isoformat()}
-            for r in rows
+            for r in matched[:limit]
         ]}
     if name == "events:appendLog":
         write_log(str(args.get("level") or "info"), str(args.get("source") or "backend"),
@@ -792,7 +805,7 @@ async def disconnect_room(room_id: str) -> dict:
     if watcher:
         await watcher.stop()
     set_room_status(room_id, connected=False, connecting=False, waiting=False,
-                    message="Disconnected")
+                    viewers=0, message="Disconnected")
     return {"status": "disconnected"}
 
 
@@ -804,6 +817,9 @@ async def connect_by_username(request: Request) -> dict:
         raise HTTPException(400, "username is required")
     room = get_room_by_username(username)
     if not room:
+        count = int((one("SELECT count(*)::int AS n FROM rooms") or {}).get("n") or 0)
+        if count >= AUTO_ROOM_QUOTA:
+            raise HTTPException(429, "room quota reached")
         room_id = str(uuid.uuid4())
         run("INSERT INTO rooms(id,name,username,provider,config,created_at) VALUES(%s,%s,%s,%s,%s::jsonb,%s)",
             (room_id, username, username, "tiktok", "{}", now_ms()))
