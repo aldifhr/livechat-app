@@ -1149,7 +1149,7 @@
       // not a message in a conversation, and holding it behind twenty queued
       // comments would bury the one thing everyone looks up for.
       if (frame.type === 'gift') {
-        // The Rust backend names the diamond value `diamonds`; older bridges
+        // The backend names the diamond value `diamonds`; older bridges
         // used `value`. Both are the same number to this page.
         renderGift(frame.user, frame.giftName, frame.count, frame.diamonds != null ? frame.diamonds : frame.value, frame.userId, frame.giftImage)
         return

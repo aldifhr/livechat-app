@@ -1,7 +1,7 @@
 import 'server-only'
 
 /**
- * RPC client for the Rust backend.
+ * RPC client for the Python backend.
  *
  * The Next.js gateway still speaks the old function names (`rooms:list`,
  * `events:recentForRoom`, ...). Keeping that vocabulary here means the gateway,

@@ -52,8 +52,6 @@ web/convex/*.js
 # TikTok bridge dependencies
 backend/node_modules/
 
-# Rust backend
-api_rs/target/
 
 # Python
 __pycache__/

@@ -14,9 +14,8 @@
 #   - A Convex deploy. Functions are typechecked here; pushing them is a
 #     deliberate deploy action on the VPS, not a CI step.
 #
-# The production backend is `api_py/` (Python + PostgreSQL). `api_rs/` is kept
-# as a tested rollback path. The Node bridge and Convex code are reference only;
-# `shared/` stayed because the dashboard imports it.
+# The backend is `api_py/` (Python + PostgreSQL). The Node bridge and Convex
+# code are reference only; `shared/` stayed because the dashboard imports it.
 
 name: ci
 
@@ -84,17 +83,3 @@ jobs:
           python-version: "3.12"
       - run: pip install -r requirements.txt pytest
       - run: python -m pytest -q
-
-  rust:
-    name: rust backend (rollback)
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: api_rs
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: api_rs
-      - run: cargo test --release

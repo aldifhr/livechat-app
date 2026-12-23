@@ -1,7 +1,7 @@
 #!/bin/sh
 # Back up all StreamKit state from PostgreSQL (rooms, events, sessions, logs).
 #
-# State lives in the database the Rust backend owns, so the backup is a
+# State lives in the database the backend owns, so the backup is a
 # pg_dump of that database rather than the Convex export this script used to
 # run: the Convex store is retired, and exporting it backed up nothing that
 # the running service reads.

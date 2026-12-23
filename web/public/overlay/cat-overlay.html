@@ -142,7 +142,7 @@ function react(frame){
     setMode('vibe')
     return
   }
-  // The Rust backend carries the diamond value as `diamonds`; older bridges
+  // The backend carries the diamond value as `diamonds`; older bridges
   // called it `value`. Reading only the old name made every gift tier 0.
   const tier=giftTier(Number(frame.diamonds != null ? frame.diamonds : frame.value)||0)
   // No hop here: the jump timeline below owns the launch, and giving it a

@@ -19,7 +19,7 @@ export const productName = process.env.PRODUCT_NAME ?? 'StreamKit'
 
 export const tagline = process.env.TAGLINE ?? 'Live chat overlays for streaming.'
 
-/** The Rust backend is reached through the Next gateway, which is up whenever
+/** The backend is reached through the Next gateway, which is up whenever
  *  the dashboard itself is up. The banner this used to drive is kept as a
  *  constant so the shell stays simple. */
 export const tokenConfigured = true

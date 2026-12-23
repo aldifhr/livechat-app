@@ -15,7 +15,6 @@ manifest** — `npm install` at the root does nothing, and that is deliberate.
 ```
 .
 ├── api_py/           The primary backend. See "Backend" below.
-├── api_rs/           Rust backend, kept as a tested rollback path.
 ├── backend/          Retired Node bridge (reference only).
 ├── web/              Next.js dashboard.
 ├── shared/           Cross-app TypeScript contracts: overlay, events,
@@ -28,13 +27,11 @@ manifest** — `npm install` at the root does nothing, and that is deliberate.
 
 One Python process owns everything: rooms, events, sessions and logs live in
 PostgreSQL; the same process holds the TikTok socket and the overlay WebSocket
-fan-out. The Rust backend (`api_rs/`) is kept as a tested rollback path; the
-production unit is `streamkit-python.service`.
+fan-out. The production unit is `streamkit-python.service`.
 
 | Part | What it is | Stack |
 |---|---|---|
 | `api_py/app.py` | RPC, control endpoints, WS fan-out, TikTok watcher | FastAPI + psycopg + TikTokLive |
-| `api_rs/src/main.rs` | Same backend in Rust, rollback path | Axum + tokio-postgres + piratetok-live-rs |
 | `bench/` | Workload + comparison + smoke check | Node |
 
 The Next.js gateway still speaks the old function names (`rooms:list`,
@@ -43,12 +40,10 @@ rewritten. Room IDs were kept during migration, so existing OBS links still
 work.
 
 ```
-api_rs/
-├── src/main.rs    everything: RPC dispatch, watcher, sockets, SQL
-└── Cargo.toml
+api_py/
+└── app.py         RPC dispatch, watcher, sockets, SQL
 bench/
 ├── bench.mjs      workload against the running backend
-├── compare.mjs    turns two results into a comparison table
 ├── smoke-connect.mjs  verifies a handle connect really stores a room
 └── contract-check.mjs  checks every gateway route + WS frame shape
 ```
@@ -65,8 +60,6 @@ cd api_py
 .venv/bin/python -m pytest -q
 
 cd ../bench
-STREAMKIT_TOKEN=... node bench.mjs http://127.0.0.1:8004 rust results/rust.json
-node compare.mjs   # needs results/python.json and results/rust.json
 STREAMKIT_SESSION=... node contract-check.mjs http://127.0.0.1:5184
 ```
 
