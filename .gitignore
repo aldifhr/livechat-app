@@ -54,3 +54,7 @@ backend/node_modules/
 
 # Rust backend
 api_rs/target/
+
+# Python
+__pycache__/
+api_py/.venv/

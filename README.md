@@ -7,14 +7,15 @@ manifest** — `npm install` at the root does nothing, and that is deliberate.
 
 | Part | What it is | Stack |
 |---|---|---|
-| `api_rs/` | Backend: Postgres state, TikTok watcher, overlay sockets | Rust + Axum + PostgreSQL |
+| `api_py/` | Backend: Postgres state, TikTok watcher, overlay sockets | Python + FastAPI + PostgreSQL |
 | `web/` | Dashboard: stream list, per-stream pages, overlay builder | Next.js 16 + React 19 |
 
 ## Layout
 
 ```
 .
-├── api_rs/           The only backend. See "Backend" below.
+├── api_py/           The primary backend. See "Backend" below.
+├── api_rs/           Rust backend, kept as a tested rollback path.
 ├── backend/          Retired Node bridge (reference only).
 ├── web/              Next.js dashboard.
 ├── shared/           Cross-app TypeScript contracts: overlay, events,
@@ -25,15 +26,15 @@ manifest** — `npm install` at the root does nothing, and that is deliberate.
 
 ## Backend (StreamKit)
 
-One Rust process owns everything: rooms, events, sessions and logs live in
+One Python process owns everything: rooms, events, sessions and logs live in
 PostgreSQL; the same process holds the TikTok socket and the overlay WebSocket
-fan-out. Convex and the Node bridge are gone; the historical benchmark result
-from the earlier Python implementation is kept in `bench/results/` only as
-evidence of the migration decision.
+fan-out. The Rust backend (`api_rs/`) is kept as a tested rollback path; the
+production unit is `streamkit-python.service`.
 
 | Part | What it is | Stack |
 |---|---|---|
-| `api_rs/src/main.rs` | RPC, control endpoints, WS fan-out, TikTok watcher | Axum + tokio-postgres + piratetok-live-rs |
+| `api_py/app.py` | RPC, control endpoints, WS fan-out, TikTok watcher | FastAPI + psycopg + TikTokLive |
+| `api_rs/src/main.rs` | Same backend in Rust, rollback path | Axum + tokio-postgres + piratetok-live-rs |
 | `bench/` | Workload + comparison + smoke check | Node |
 
 The Next.js gateway still speaks the old function names (`rooms:list`,
@@ -54,15 +55,14 @@ bench/
 
 ### Running it
 
-`streamkit-rust.service` runs the release binary on `127.0.0.1:8004` with
+`streamkit-python.service` runs uvicorn on `127.0.0.1:8004` with
 `/etc/streamkit/backend.env` (database URL + API token). nginx on
 `kit-backend.aldifhr.my.id` routes `/`, `/ws/` and `/api/room-connect*` to it.
 The dashboard sets `STREAMKIT_API_URL` (defaults to `http://127.0.0.1:8004`).
 
 ```bash
-cd api_rs
-cargo test --release
-cargo build --release
+cd api_py
+.venv/bin/python -m pytest -q
 
 cd ../bench
 STREAMKIT_TOKEN=... node bench.mjs http://127.0.0.1:8004 rust results/rust.json
@@ -73,9 +73,9 @@ STREAMKIT_SESSION=... node contract-check.mjs http://127.0.0.1:5184
 ### API
 
 The dashboard calls `/api/backend/...` on the Next server, which forwards
-everything to the Rust backend through `POST /rpc`, including the TikTok
+everything to the Python backend through `POST /rpc`, including the TikTok
 connect/disconnect paths. The session gate in `web/src/proxy.ts` is the browser
-auth; the Rust service additionally requires `STREAMKIT_TOKEN` on all
+auth; the backend additionally requires `STREAMKIT_TOKEN` on all
 privileged calls.
 
 | Method | Endpoint | Notes |
@@ -88,7 +88,7 @@ privileged calls.
 | `POST` | `/api/room-connect-by-username`, `/room-connect/{id}`, `/connect`, `/disconnect` | TikTok watcher |
 | `POST` | `/api/rooms/{id}/trigger`, `/api/hooks/{id}` | Manual trigger / webhook |
 | `GET` | `/api/health`, `/api/metrics`, `/api/analytics`, `/api/logs` | Ops |
-| `WS` | `/ws/{overlay\|room\|customizer}/{id}` | Event stream (Rust backend) |
+| `WS` | `/ws/{overlay\|room\|customizer}/{id}` | Event stream (Python backend) |
 
 ### Env
 
@@ -224,8 +224,8 @@ scripts/backup-rooms.sh  # daily Convex export, 14-day prune
 | Unit | Role |
 |---|---|
 | `convex-local.service` | Convex self-hosted backend, port 3210 |
-| `tiktok-bridge.service` | Node TikTok bridge + WS fan-out, port 8003 |
-| `streamtools-web.service` | Next dashboard from `.next/standalone` |
+| `streamkit-python.service` | Python backend + WS fan-out, port 8004 |
+| `livechat-web.service` | Next dashboard from `.next/standalone` |
 | `streamkit-rooms-backup.service`/`.timer` | Daily Convex export backup |
 
 nginx holds back part of the surface: `/ws/` and `= /api/room-connect-by-username`
