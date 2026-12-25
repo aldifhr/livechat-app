@@ -3,7 +3,7 @@
  *
  *   STREAMKIT_SESSION=... node bench/contract-check.mjs http://127.0.0.1:5184
  *
- * The expected shapes come from web/src/lib/types.ts and from the gateway's
+ * The expected shapes come from frontend/src/lib/types.ts and from the gateway's
  * own response mapping. A throwaway room is created and deleted. No secrets
  * are printed; the session value is only sent as a cookie.
  */

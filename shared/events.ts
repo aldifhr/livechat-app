@@ -1,5 +1,5 @@
 /**
- * Shared WebSocket frame contract sent by the TikTok bridge (backend/frames.js)
+ * Shared WebSocket frame contract sent by the Python backend
  * (/ws/overlay/{room_id}) and consumed by the web dashboard and overlay pages.
  */
 

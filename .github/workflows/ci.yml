@@ -1,21 +1,16 @@
 # Every suite in the repo, on every push.
 #
-# There was no CI at all, which made "everything is green" a claim about whoever
-# last remembered to run it. Three parts build from three directories with three
-# different toolchains and no root manifest between them, so they are three jobs:
-# one failure should not hide the other two, and each is a few minutes rather
-# than one queue behind a Tauri build.
+# Two parts build from two directories with two toolchains and no root manifest
+# between them, so they are two jobs: one failure should not hide the other.
 #
 # What is NOT here, and why:
-#   - `scripts/deploy-web.sh` touching a real deployment. The suites never
-#     reach a live Convex deployment or a TikTok socket.
-#   - Any secret. Nothing in any suite reads one; the Convex token gate is
-#     exercised by setting `STREAMKIT_TOKEN` in the test's own env.
-#   - A Convex deploy. Functions are typechecked here; pushing them is a
-#     deliberate deploy action on the VPS, not a CI step.
+#   - `scripts/deploy-frontend.sh` touching a real deployment. The suites never
+#     reach a live backend or a TikTok socket.
+#   - Any secret. Nothing in any suite reads one; the token gate is exercised by
+#     setting `STREAMKIT_TOKEN` in the test's own env.
 #
-# The backend is `api_py/` (Python + PostgreSQL). The Node bridge and Convex
-# code are reference only; `shared/` stayed because the dashboard imports it.
+# The backend is `backend/` (Python + PostgreSQL). `shared/` stays because the
+# dashboard imports it.
 
 name: ci
 
@@ -24,58 +19,38 @@ on:
     branches: [main]
   pull_request:
 
-# A new push to the same branch cancels the run it supersedes, so a branch with
-# five commits does not queue five full builds behind each other.
+# A new push to the same branch cancels the run it supersedes.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  web:
+  frontend:
     name: dashboard
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: web
+        working-directory: frontend
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: web/package-lock.json
+          cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
-      # A stale BRIDGE_URL here is invisible in unit tests but breaks every
-      # Connect button in production with a 502 from the Next gateway.
-      - run: grep -q 'BRIDGE_URL=http://127.0.0.1:8004' ../deploy/systemd/livechat-web.service
-      # Convex functions have their own tsconfig (the app's excludes them).
-      # Typechecked here so a broken mutation fails CI, not the deploy.
-      - run: npx tsc --noEmit -p convex/tsconfig.json
+      # A stale API URL here is invisible in unit tests but breaks every Connect
+      # button in production with a 502 from the Next gateway.
+      - run: grep -q 'STREAMKIT_API_URL=http://127.0.0.1:8004' ../deploy/systemd/livechat-web.service
 
-  bridge:
-    name: tiktok bridge (node)
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: backend
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: backend/package-lock.json
-      - run: npm ci
-      - run: npm test
-
-  python:
+  backend:
     name: python backend
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: api_py
+        working-directory: backend
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
